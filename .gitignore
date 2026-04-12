@@ -5,3 +5,7 @@ test64
 .*.swp
 Makefile.bak
 bwamem-lite
+.omx/
+data/
+build/
+.worktrees/
