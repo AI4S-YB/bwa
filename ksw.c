@@ -26,8 +26,14 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <assert.h>
+#include <string.h>
+#include <stdio.h>
+#include <time.h>
 #if defined __SSE2__
 #include <emmintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+#include <immintrin.h>
+#endif
 #elif defined __ARM_NEON
 #include "neon_sse.h"
 #else
@@ -48,6 +54,62 @@
 #endif
 
 const kswr_t g_defr = { 0, -1, -1, -1, -1, -1, -1 };
+
+typedef struct {
+	unsigned long long calls[3][4];
+	unsigned long long total_ns[3][4];
+} ksw_extend2_profile_t;
+
+static ksw_extend2_profile_t g_ksw_extend2_profile;
+
+static unsigned long long ksw_extend2_now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+
+static int ksw_extend2_profile_enabled(void)
+{
+	static int cached = -1;
+	const char *env;
+	if (cached >= 0) return cached;
+	env = getenv("BWA_KSW_PROFILE_BACKEND");
+	cached = env && env[0] && strcmp(env, "0") != 0 ? 1 : 0;
+	return cached;
+}
+
+static int ksw_extend2_profile_bucket(int span)
+{
+	if (span <= 128) return 0;
+	if (span <= 256) return 1;
+	if (span <= 512) return 2;
+	return 3;
+}
+
+static void ksw_extend2_profile_report(void)
+{
+	static const char *mode_name[3] = {"scalar", "avx2", "sse2dp"};
+	int m, b;
+	if (!ksw_extend2_profile_enabled()) return;
+	for (m = 0; m < 3; ++m) {
+		fprintf(stderr, "[ksw_extend2_profile] backend=%s", mode_name[m]);
+		for (b = 0; b < 4; ++b)
+			fprintf(stderr, " bucket%d_calls=%llu bucket%d_total=%.3f", b,
+				g_ksw_extend2_profile.calls[m][b], b,
+				g_ksw_extend2_profile.total_ns[m][b] / 1e9);
+		fputc('\n', stderr);
+	}
+}
+
+static void ksw_extend2_profile_init(void)
+{
+	static int inited = 0;
+	if (!inited && ksw_extend2_profile_enabled()) {
+		atexit(ksw_extend2_profile_report);
+		inited = 1;
+	}
+}
 
 struct _kswq_t {
 	int qlen, slen;
@@ -413,7 +475,49 @@ typedef struct {
 	int32_t h, e;
 } eh_t;
 
-int ksw_extend2(int qlen, const uint8_t *query, int tlen, const uint8_t *target, int m, const int8_t *mat, int o_del, int e_del, int o_ins, int e_ins, int w, int end_bonus, int zdrop, int h0, int *_qle, int *_tle, int *_gtle, int *_gscore, int *_max_off)
+typedef void (*ksw_qp_builder_t)(int, const uint8_t*, int, const int8_t*, int8_t*);
+
+static __thread const char *g_ksw_extend2_backend_label = "scalar";
+
+static void ksw_extend2_build_qp_scalar(int qlen, const uint8_t *query, int m, const int8_t *mat, int8_t *qp)
+{
+	int i, j, k;
+	for (k = i = 0; k < m; ++k) {
+		const int8_t *p = &mat[k * m];
+		for (j = 0; j < qlen; ++j) qp[i++] = p[query[j]];
+	}
+}
+
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+__attribute__((target("avx2")))
+static void ksw_extend2_build_qp_avx2(int qlen, const uint8_t *query, int m, const int8_t *mat, int8_t *qp)
+{
+	int j, k;
+	const __m256i low_mask = _mm256_set1_epi8(0x0f);
+	for (k = 0; k < m; ++k) {
+		const int8_t *p = &mat[k * m];
+		int8_t *dst = qp + k * qlen;
+		__m256i lut = _mm256_setr_epi8(
+			p[0], p[1], p[2], p[3], p[4], 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0,
+			p[0], p[1], p[2], p[3], p[4], 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0
+		);
+		for (j = 0; j + 32 <= qlen; j += 32) {
+			__m256i qv = _mm256_loadu_si256((const __m256i*)(query + j));
+			__m256i idx = _mm256_and_si256(qv, low_mask);
+			__m256i out = _mm256_shuffle_epi8(lut, idx);
+			_mm256_storeu_si256((__m256i*)(dst + j), out);
+		}
+		for (; j < qlen; ++j) dst[j] = p[query[j]];
+	}
+}
+#define KSW_HAVE_EXTEND2_AVX2 1
+#else
+#define KSW_HAVE_EXTEND2_AVX2 0
+#endif
+
+static int ksw_extend2_impl(int qlen, const uint8_t *query, int tlen, const uint8_t *target, int m, const int8_t *mat, int o_del, int e_del, int o_ins, int e_ins, int w, int end_bonus, int zdrop, int h0, int *_qle, int *_tle, int *_gtle, int *_gscore, int *_max_off, ksw_qp_builder_t build_qp)
 {
 	eh_t *eh; // score array
 	int8_t *qp; // query profile
@@ -422,11 +526,7 @@ int ksw_extend2(int qlen, const uint8_t *query, int tlen, const uint8_t *target,
 	// allocate memory
 	qp = malloc(qlen * m);
 	eh = calloc(qlen + 1, 8);
-	// generate the query profile
-	for (k = i = 0; k < m; ++k) {
-		const int8_t *p = &mat[k * m];
-		for (j = 0; j < qlen; ++j) qp[i++] = p[query[j]];
-	}
+	build_qp(qlen, query, m, mat, qp);
 	// fill the first row
 	eh[0].h = h0; eh[1].h = h0 > oe_ins? h0 - oe_ins : 0;
 	for (j = 2; j <= qlen && eh[j-1].h > e_ins; ++j)
@@ -512,6 +612,113 @@ int ksw_extend2(int qlen, const uint8_t *query, int tlen, const uint8_t *target,
 	if (_gscore) *_gscore = gscore;
 	if (_max_off) *_max_off = max_off;
 	return max;
+}
+
+static int ksw_extend2_scalar(int qlen, const uint8_t *query, int tlen, const uint8_t *target, int m, const int8_t *mat, int o_del, int e_del, int o_ins, int e_ins, int w, int end_bonus, int zdrop, int h0, int *_qle, int *_tle, int *_gtle, int *_gscore, int *_max_off)
+{
+	return ksw_extend2_impl(qlen, query, tlen, target, m, mat, o_del, e_del, o_ins, e_ins, w, end_bonus, zdrop, h0, _qle, _tle, _gtle, _gscore, _max_off, ksw_extend2_build_qp_scalar);
+}
+
+#if KSW_HAVE_EXTEND2_AVX2
+__attribute__((target("avx2")))
+static int ksw_extend2_avx2(int qlen, const uint8_t *query, int tlen, const uint8_t *target, int m, const int8_t *mat, int o_del, int e_del, int o_ins, int e_ins, int w, int end_bonus, int zdrop, int h0, int *_qle, int *_tle, int *_gtle, int *_gscore, int *_max_off)
+{
+	return ksw_extend2_impl(qlen, query, tlen, target, m, mat, o_del, e_del, o_ins, e_ins, w, end_bonus, zdrop, h0, _qle, _tle, _gtle, _gscore, _max_off, ksw_extend2_build_qp_avx2);
+}
+#endif
+
+static int ksw_extend2_use_avx2(void)
+{
+	const char *env = getenv("BWA_KSW_BACKEND");
+	if (env) {
+		if (strcmp(env, "scalar") == 0) return 0;
+#if KSW_HAVE_EXTEND2_AVX2
+		if (strcmp(env, "avx2") == 0) return 1;
+#endif
+	}
+#if KSW_HAVE_EXTEND2_AVX2 && (defined(__x86_64__) || defined(__i386__))
+	static int cached_cpu_has_avx2 = -1;
+	if (cached_cpu_has_avx2 < 0)
+		cached_cpu_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+	return cached_cpu_has_avx2;
+#else
+	return 0;
+#endif
+}
+
+const char *ksw_extend2_backend_name(void)
+{
+	return g_ksw_extend2_backend_label;
+}
+
+typedef enum {
+	KSW_EXTEND_SCALAR = 0,
+	KSW_EXTEND_AVX2 = 1,
+	KSW_EXTEND_SSE2DP = 2
+} ksw_extend2_mode_t;
+
+static ksw_extend2_mode_t ksw_extend2_select_mode(int qlen, int tlen, int m, const int8_t *mat, int o_del, int e_del, int o_ins, int e_ins, int h0)
+{
+	const char *env = getenv("BWA_KSW_BACKEND");
+	const char *experimental = getenv("BWA_KSW_EXPERIMENTAL_SSE2DP");
+	if (env) {
+		if (strcmp(env, "scalar") == 0) return KSW_EXTEND_SCALAR;
+		if (strcmp(env, "avx2") == 0) return KSW_EXTEND_AVX2;
+		if (strcmp(env, "sse2dp") == 0 && experimental && strcmp(experimental, "0") != 0)
+			return ksw_extend2_sse2dp_supported(qlen, tlen, m, mat, o_del, e_del, o_ins, e_ins, h0)? KSW_EXTEND_SSE2DP : KSW_EXTEND_AVX2;
+	}
+#if KSW_HAVE_EXTEND2_AVX2
+	if (ksw_extend2_use_avx2()) return KSW_EXTEND_AVX2;
+#endif
+	return KSW_EXTEND_SCALAR;
+}
+
+int ksw_extend2(int qlen, const uint8_t *query, int tlen, const uint8_t *target, int m, const int8_t *mat, int o_del, int e_del, int o_ins, int e_ins, int w, int end_bonus, int zdrop, int h0, int *_qle, int *_tle, int *_gtle, int *_gscore, int *_max_off)
+{
+	ksw_extend2_mode_t mode = ksw_extend2_select_mode(qlen, tlen, m, mat, o_del, e_del, o_ins, e_ins, h0);
+	int bucket = -1;
+	unsigned long long t0 = 0, dt;
+	ksw_extend2_profile_init();
+	if (ksw_extend2_profile_enabled()) {
+		bucket = ksw_extend2_profile_bucket(qlen + tlen);
+		t0 = ksw_extend2_now_ns();
+	}
+#if 1
+	if (mode == KSW_EXTEND_SSE2DP) {
+		int ret;
+		g_ksw_extend2_backend_label = "sse2dp";
+		ret = ksw_extend2_sse2dp(qlen, query, tlen, target, m, mat, o_del, e_del, o_ins, e_ins, w, end_bonus, zdrop, h0, _qle, _tle, _gtle, _gscore, _max_off);
+		if (bucket >= 0) {
+			dt = ksw_extend2_now_ns() - t0;
+			__sync_fetch_and_add(&g_ksw_extend2_profile.calls[2][bucket], 1);
+			__sync_fetch_and_add(&g_ksw_extend2_profile.total_ns[2][bucket], dt);
+		}
+		return ret;
+	}
+#endif
+#if KSW_HAVE_EXTEND2_AVX2
+	if (mode == KSW_EXTEND_AVX2) {
+		int ret;
+		g_ksw_extend2_backend_label = "avx2";
+		ret = ksw_extend2_avx2(qlen, query, tlen, target, m, mat, o_del, e_del, o_ins, e_ins, w, end_bonus, zdrop, h0, _qle, _tle, _gtle, _gscore, _max_off);
+		if (bucket >= 0) {
+			dt = ksw_extend2_now_ns() - t0;
+			__sync_fetch_and_add(&g_ksw_extend2_profile.calls[1][bucket], 1);
+			__sync_fetch_and_add(&g_ksw_extend2_profile.total_ns[1][bucket], dt);
+		}
+		return ret;
+	}
+#endif
+	g_ksw_extend2_backend_label = "scalar";
+	{
+		int ret = ksw_extend2_scalar(qlen, query, tlen, target, m, mat, o_del, e_del, o_ins, e_ins, w, end_bonus, zdrop, h0, _qle, _tle, _gtle, _gscore, _max_off);
+		if (bucket >= 0) {
+			dt = ksw_extend2_now_ns() - t0;
+			__sync_fetch_and_add(&g_ksw_extend2_profile.calls[0][bucket], 1);
+			__sync_fetch_and_add(&g_ksw_extend2_profile.total_ns[0][bucket], dt);
+		}
+		return ret;
+	}
 }
 
 int ksw_extend(int qlen, const uint8_t *query, int tlen, const uint8_t *target, int m, const int8_t *mat, int gapo, int gape, int w, int end_bonus, int zdrop, int h0, int *qle, int *tle, int *gtle, int *gscore, int *max_off)

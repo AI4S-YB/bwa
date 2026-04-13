@@ -5,7 +5,7 @@ WRAP_MALLOC=-DUSE_MALLOC_WRAPPERS
 AR=			ar
 DFLAGS=		-DHAVE_PTHREAD $(WRAP_MALLOC)
 LOBJS=		utils.o kthread.o kstring.o ksw.o bwt.o bntseq.o bwa.o bwamem.o bwamem_pair.o bwamem_extra.o malloc_wrap.o \
-			QSufSort.o bwt_gen.o rope.o rle.o is.o bwtindex.o
+			QSufSort.o bwt_gen.o rope.o rle.o is.o bwtindex.o ksw2_extz2_sse.o ksw_sse2dp.o
 AOBJS=		bwashm.o bwase.o bwaseqio.o bwtgap.o bwtaln.o bamlite.o \
 			bwape.o kopen.o pemerge.o maxk.o \
 			bwtsw2_core.o bwtsw2_main.o bwtsw2_aux.o bwt_lite.o \
@@ -14,6 +14,17 @@ PROG=		bwa
 INCLUDES=	
 LIBS=		-lm -lz -lpthread
 SUBDIRS=	.
+ASM_OUT_DIR?=	build/asm
+ASM_SRCS?=	ksw.c
+ASM_TARGETS=	$(addprefix $(ASM_OUT_DIR)/,$(ASM_SRCS:.c=.s))
+TEST_PROG=	ksw-extend-test
+
+ifeq ($(BWA_NATIVE),1)
+	CFLAGS := $(filter-out -g,$(CFLAGS))
+	CFLAGS += -march=native -mtune=native -fno-semantic-interposition
+	WRAP_MALLOC=
+	DFLAGS := -DHAVE_PTHREAD $(WRAP_MALLOC)
+endif
 
 ifeq ($(shell uname -s),Linux)
 	LIBS += -lrt
@@ -32,7 +43,19 @@ endif
 .c.o:
 		$(CC) -c $(CFLAGS) $(DFLAGS) $(INCLUDES) $(CPPFLAGS) $< -o $@
 
+$(ASM_OUT_DIR)/%.s: %.c
+		@mkdir -p $(dir $@)
+		$(CC) $(CFLAGS) $(DFLAGS) $(INCLUDES) $(CPPFLAGS) -S $< -o $@
+
 all:$(PROG)
+
+emit-asm: $(ASM_TARGETS)
+
+$(TEST_PROG): tests/ksw_extend_test.o ksw.o ksw_sse2dp.o ksw2_extz2_sse.o malloc_wrap.o
+		$(CC) $(CFLAGS) $(LDFLAGS) tests/ksw_extend_test.o ksw.o ksw_sse2dp.o ksw2_extz2_sse.o malloc_wrap.o -o $@ $(LIBS)
+
+test-ksw-extend: $(TEST_PROG)
+		./$(TEST_PROG)
 
 bwa:libbwa.a $(AOBJS) main.o
 		$(CC) $(CFLAGS) $(LDFLAGS) $(AOBJS) main.o -o $@ -L. -lbwa $(LIBS)
@@ -44,7 +67,7 @@ libbwa.a:$(LOBJS)
 		$(AR) -csru $@ $(LOBJS)
 
 clean:
-		rm -f gmon.out *.o a.out $(PROG) *~ *.a
+		rm -f gmon.out *.o tests/*.o a.out $(PROG) $(TEST_PROG) *~ *.a
 
 depend:
 	( LC_ALL=C ; export LC_ALL; makedepend -Y -- $(CFLAGS) $(DFLAGS) $(CPPFLAGS) -- *.c )
@@ -87,6 +110,8 @@ is.o: malloc_wrap.h
 kopen.o: malloc_wrap.h
 kstring.o: kstring.h malloc_wrap.h
 ksw.o: scalar_sse.h ksw.h malloc_wrap.h
+ksw2_extz2_sse.o: ksw2.h
+ksw_sse2dp.o: ksw.h ksw2.h malloc_wrap.h
 main.o: kstring.h malloc_wrap.h utils.h
 malloc_wrap.o: malloc_wrap.h
 maxk.o: bwa.h bntseq.h bwt.h bwamem.h kseq.h malloc_wrap.h
